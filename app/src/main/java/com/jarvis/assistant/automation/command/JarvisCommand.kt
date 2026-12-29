@@ -28,4 +28,9 @@ sealed class JarvisCommand {
     object RecallFavoriteSong : JarvisCommand()
     object RecallRoutine : JarvisCommand()
     object GoToBackground : JarvisCommand()
+
+    // Local Meme Audio
+    data class PlayMeme(val query: String, val durationSeconds: Int? = null) : JarvisCommand()
+    object PlayAllMemes : JarvisCommand()
+    object StopMeme : JarvisCommand()
 }

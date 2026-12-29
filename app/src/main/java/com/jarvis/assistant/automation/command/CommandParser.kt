@@ -335,6 +335,64 @@ object CommandParser {
             }
         }
 
+        // 8b. Local Meme Audio Commands (Priority BEFORE YouTube fallback so memes never launch YouTube)
+        val hasExplicitYouTube = clean.contains("youtube") || clean.contains("यूट्यूब") || clean.contains("यू ट्यूब")
+        val hasExplicitSongVideo = Regex("(?i)(?:^|\\s)(?:song|songs|gana|gaana|gane|music|video|videos|track|गाना|गाने|सॉन्ग|वीडियो|म्यूजिक)(?:\\s|$)").containsMatchIn(clean)
+        val hasMemeKeyword = Regex("(?i)(?:^|\\s)(?:meme|memes|audio|dialogue|dialogues|sound|clip|wali|wala|मीम|ऑडियो|डायलॉग|वाली|वाला)(?:\\s|$)").containsMatchIn(clean)
+
+        // A. Stop Meme Playback Immediately
+        val stopMemeRegex = Regex(
+            "$prefix(?:stop|stop\\s+(?:the\\s+)?(?:meme|audio|it|sound)|ruk|ruk\\s+ja|ruk\\s+jao|rok\\s+do|band\\s+karo|band\\s+kar\\s+do|(?:audio|meme|मीम|ऑडियो)\\s+(?:band|बंद)\\s+(?:karo|kar\\s+do|करो|कर\\s+दो)|स्टॉप|रुक|रुक\\s+जा|रुक\\s+जाओ|रोक\\s+दो|बंद\\s+करो|बंद\\s+कर\\s+दो)$"
+        )
+        if (!hasExplicitYouTube && stopMemeRegex.matches(clean)) {
+            return ParsedCommandResult(JarvisCommand.StopMeme, 0.99f, "MEME_STOP")
+        }
+
+        // B. Play All Memes Sequentially (Playlist)
+        val isPlayAllMemes = !hasExplicitYouTube && (
+            clean.matches(Regex("$prefix(?:play\\s+all\\s+(?:the\\s+)?memes?(?:\\s+audio)?|play\\s+(?:the\\s+)?meme\\s+(?:list|playlist))$")) ||
+            clean.matches(Regex("$prefix(?:meme\\s+(?:list|playlist)\\s+(?:mein|me|mai)\\s+se\\s+)?(?:saari|sari|sabhi|saare|sare|all)\\s+(?:memes?\\s+)?(?:audio|memes?|clips?|dialogues?)\\s*(?:play\\s+karo|play\\s+kardo|play\\s+kar\\s+do|chalao|chala\\s+do|bajao|baja\\s+do|play)$")) ||
+            clean.matches(Regex("$prefix(?:मीम\\s+(?:लिस्ट|प्लेलिस्ट)\\s+में\\s+से\\s+)?(?:सारी|सभी|सारे|सब)\\s+(?:मीम\\s+)?(?:ऑडियो|मीम|क्लिप|डायलॉग)\\s*(?:प्ले\\s+करो|प्ले\\s+कर\\s+दो|चलाओ|चला\\s+दो|बजाओ|प्ले)$"))
+        )
+        if (isPlayAllMemes) {
+            return ParsedCommandResult(JarvisCommand.PlayAllMemes, 0.99f, "MEME_PLAY_ALL")
+        }
+
+        // C. Play Single Meme (with optional duration timer, no ".mp3" required)
+        if (!hasExplicitYouTube && !hasExplicitSongVideo) {
+            val (withoutDuration, durationSeconds) = extractMemeDuration(clean)
+            val hasDuration = durationSeconds != null && durationSeconds > 0
+
+            // Prefix form: "meme play karo hansi", "audio chalao welcome", "play meme hansi", "प्ले करो वेलकम"
+            val memePrefixMatch = Regex(
+                "$prefix(?:(?:meme|audio|dialogue|मीम|ऑडियो|डायलॉग)\\s+(?:play\\s+karo|play\\s+kardo|play\\s+kar\\s+do|chalao|chala\\s+do|bajao|play|प्ले\\s+करो|चलाओ|बजाओ)|play\\s+(?:meme|audio|dialogue|मीम|ऑडियो|डायलॉग))\\s+(.+)$"
+            ).find(withoutDuration)
+
+            if (memePrefixMatch != null) {
+                val query = cleanMemeQuery(memePrefixMatch.groupValues[1])
+                if (query.isNotBlank()) {
+                    val tag = if (hasDuration) "MEME_PLAY_TIMED" else "MEME_PLAY"
+                    return ParsedCommandResult(JarvisCommand.PlayMeme(query, durationSeconds), 0.98f, tag)
+                }
+            }
+
+            // Suffix form: "welcome play karo", "hansi wali audio play karo", "वेलकम ऑडियो प्ले करो",
+            // "funny wali audio 5 second tak play karo", "hansi audio 1 minute tak chalao", "welcome 10 sec play karo"
+            val memeSuffixMatch = Regex(
+                "^(.+?)\\s*(?:play\\s+karo|play\\s+kardo|play\\s+kar\\s+do|chalao|chala\\s+do|bajao|baja\\s+do|प्ले\\s+करो|प्ले\\s+कर\\s+दो|चलाओ|चला\\s+दो|बजाओ)$"
+            ).find(withoutDuration)
+
+            if (memeSuffixMatch != null && !clean.startsWith("open ") && !clean.startsWith("launch ") && !clean.startsWith("search ")) {
+                val rawTarget = memeSuffixMatch.groupValues[1].trim()
+                val query = cleanMemeQuery(rawTarget)
+                val isCasualGame = listOf("cricket", "match", "game", "football").contains(query.lowercase(Locale.ROOT))
+                if (query.isNotBlank() && !isCasualGame && (hasMemeKeyword || hasDuration || !rawTarget.contains(" on "))) {
+                    val tag = if (hasDuration) "MEME_PLAY_TIMED" else "MEME_PLAY"
+                    return ParsedCommandResult(JarvisCommand.PlayMeme(query, durationSeconds), 0.97f, tag)
+                }
+            }
+        }
+
         // 9. YouTube Video Play & Search (Strict Intent Anchoring)
         // Compound command: "open youtube and play [song]" / "open youtube and search [query]"
         val openAndPlayMatch = Regex("$prefix(?:open\\s+youtube\\s+(?:and|&)?\\s*(?:play|search)\\s+)(.+)$", RegexOption.IGNORE_CASE).find(clean)
@@ -523,5 +581,66 @@ object CommandParser {
             "hundred", "full", "max", "maximum", "highest" -> 100
             else -> null
         }
+    }
+
+    private fun extractMemeDuration(text: String): Pair<String, Int?> {
+        val numberPattern = "(\\d{1,3}|one|ek|एक|two|do|दो|three|teen|तीन|four|char|चार|five|paanch|panch|पांच|पाँच|six|chhe|छह|seven|saat|सात|eight|aath|आठ|nine|nau|नौ|ten|das|दस|fifteen|pandrah|पंद्रह|twenty|bees|बीस|thirty|tees|तीस|sixty|saath|साठ)"
+        val unitPattern = "(seconds?|secs?|सेकंड|सेकेंड|minutes?|mins?|मिनट)"
+        val durationRegex = Regex(
+            "(?:\\s+(?:for|ke\\s+liye|के\\s+लिए))?\\s*$numberPattern\\s*$unitPattern(?:\\s+(?:tak|तक|ke\\s+liye|के\\s+लिए))?",
+            RegexOption.IGNORE_CASE
+        )
+
+        val match = durationRegex.find(text) ?: return Pair(text, null)
+        val numValue = parseMemeNumberToken(match.groupValues[1]) ?: return Pair(text, null)
+        val unit = match.groupValues[2].lowercase(Locale.ROOT)
+        val isMinutes = unit.startsWith("min") || unit == "मिनट"
+        val seconds = if (isMinutes) numValue * 60 else numValue
+        val remaining = text.removeRange(match.range)
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return Pair(remaining, seconds.takeIf { it > 0 })
+    }
+
+    private fun parseMemeNumberToken(token: String): Int? {
+        val clean = token.lowercase(Locale.ROOT).trim()
+        clean.toIntOrNull()?.let { return it }
+        return when (clean) {
+            "one", "ek", "एक" -> 1
+            "two", "do", "दो" -> 2
+            "three", "teen", "तीन" -> 3
+            "four", "char", "चार" -> 4
+            "five", "paanch", "panch", "पांच", "पाँच" -> 5
+            "six", "chhe", "छह" -> 6
+            "seven", "saat", "सात" -> 7
+            "eight", "aath", "आठ" -> 8
+            "nine", "nau", "नौ" -> 9
+            "ten", "das", "दस" -> 10
+            "fifteen", "pandrah", "पंद्रह" -> 15
+            "twenty", "bees", "बीस" -> 20
+            "thirty", "tees", "तीस" -> 30
+            "sixty", "saath", "साठ" -> 60
+            else -> null
+        }
+    }
+
+    private fun cleanMemeQuery(raw: String): String {
+        val fillerWords = setOf(
+            "audio", "mp3", "wav", "ogg", "m4a",
+            "meme", "memes", "dialogue", "dialogues", "sound", "clip",
+            "wali", "wala", "play", "karo", "kardo", "kar", "do", "chalao", "chala", "bajao", "baja",
+            "tak", "for", "please", "the", "a", "an",
+            "ऑडियो", "मीम", "डायलॉग", "वाली", "वाला", "प्ले", "करो", "कर", "दो", "चलाओ", "चला", "बजाओ", "तक"
+        )
+
+        return raw
+            .replace(Regex("\\.(mp3|wav|ogg|m4a)$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N}\\s]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .split(' ')
+            .filter { token -> token.isNotBlank() && token.lowercase(Locale.ROOT) !in fillerWords }
+            .joinToString(" ")
+            .trim()
     }
 }

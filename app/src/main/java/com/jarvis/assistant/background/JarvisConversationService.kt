@@ -254,6 +254,16 @@ class JarvisConversationService : Service() {
     @Volatile
     private var suppressAudioUntilTurnComplete = false
     @Volatile
+    private var isMemeAudioPlaying = false
+    @Volatile
+    private var memeStartedAtMs = 0L
+    private val MEME_STOP_GRACE_MS = 400L
+    private val memeStopRecognizerLock = Any()
+    private var memeStopRecognizer: Recognizer? = null
+    private val memeAudioManager: com.jarvis.assistant.audio.MemeAudioManager by lazy {
+        (applicationContext as JarvisApp).memeAudioManager
+    }
+    @Volatile
     private var isExecutingTool = false
     private val currentUtteranceAudioStream = java.io.ByteArrayOutputStream()
     @Volatile
@@ -494,6 +504,7 @@ class JarvisConversationService : Service() {
         activeInstance = this
         createChannel()
         initTts()
+        setupMemeAudioCallbacks()
         headsetAudioRouter = com.jarvis.assistant.audio.HeadsetAudioRouter(applicationContext)
         taskProgressOverlay = com.jarvis.assistant.ui.agent.TaskProgressOverlay(this)
         taskProgressOverlayJob = serviceScope.launch(Dispatchers.Main.immediate) {
@@ -842,6 +853,10 @@ class JarvisConversationService : Service() {
                             thinkingTimeoutJob?.cancel()
                             thinkingTimeoutJob = null
                             lastResponseTimedOut = false
+                            if (isMemeAudioPlaying) {
+                                audioPlayer?.flush()
+                                return
+                            }
                             if (suppressAudioUntilTurnComplete) {
                                 Log.w("JarvisService", "onAudioDataReceived: Audio suppressed (suppressAudioUntilTurnComplete=true)")
                                 return
@@ -873,7 +888,7 @@ class JarvisConversationService : Service() {
                         }
 
                         override fun onAssistantTextReceived(textChunk: String) {
-                            if (textChunk.isEmpty()) return
+                            if (textChunk.isEmpty() || isMemeAudioPlaying) return
                             thinkingTimeoutJob?.cancel()
                             thinkingTimeoutJob = null
                             lastResponseTimedOut = false
@@ -902,6 +917,10 @@ class JarvisConversationService : Service() {
                         }
 
                         override fun onUserTextReceived(textChunk: String) {
+                            if (isMemeAudioPlaying) {
+                                tryHandleMemeStopSpeech(textChunk, "gemini_transcript")
+                                return
+                            }
                             lastUserSpeechDetectedTime = System.currentTimeMillis()
                             val trimmed = textChunk.trim()
                             if (trimmed.isNotEmpty()) {
@@ -1325,6 +1344,16 @@ class JarvisConversationService : Service() {
         audioRecorder = AudioRecorder { chunk, amplitude, frequencyData ->
             if (_isSessionOn.value) {
                 val now = System.currentTimeMillis()
+
+                // Complete AI silence & mic suppression during local meme playback:
+                // Never forward meme audio to Gemini Live; listen locally ONLY for stop keywords.
+                if (isMemeAudioPlaying) {
+                    consecutiveVoicedFrames = 0
+                    if (isMemeStopGraceElapsed()) {
+                        feedMemeStopRecognizer(chunk)
+                    }
+                    return@AudioRecorder
+                }
 
                 // Acoustic Echo Decay Protection (AEDP):
                 // For 150ms after speaker audio stops, discard mic chunks so room reverberation
@@ -2550,6 +2579,11 @@ class JarvisConversationService : Service() {
         val cleanSpeech = userSpeech.trim()
         if (cleanSpeech.isBlank()) return
 
+        if (isMemeAudioPlaying) {
+            tryHandleMemeStopSpeech(cleanSpeech, "local_command")
+            return
+        }
+
         if (cleanSpeech.lowercase(Locale.ROOT).matches(Regex(".*\\b(stop|cancel task|cancel automation|bas karo|ruk jao)\\b.*"))) {
             com.jarvis.assistant.automation.agent.AgentTaskEngine.requestCancellation()
             autonomousLoopJob?.cancel()
@@ -2821,6 +2855,21 @@ class JarvisConversationService : Service() {
         if (command is com.jarvis.assistant.automation.command.JarvisCommand.PlayYouTube) {
             audioPlayer?.flush()
         }
+        if (command is com.jarvis.assistant.automation.command.JarvisCommand.PlayMeme ||
+            command is com.jarvis.assistant.automation.command.JarvisCommand.PlayAllMemes
+        ) {
+            audioPlayer?.flush()
+            try { tts?.stop() } catch (_: Exception) {}
+            suppressAudioUntilTurnComplete = true
+        }
+        if (command is com.jarvis.assistant.automation.command.JarvisCommand.StopMeme) {
+            if (isMemeAudioPlaying && !isMemeStopGraceElapsed()) {
+                Log.d("JarvisService", "Ignored StopMeme during 400ms grace window")
+                return
+            }
+            memeAudioManager.stop("user_stop")
+            return
+        }
         val app = application as? JarvisApp ?: return
 
         serviceScope.launch {
@@ -2897,6 +2946,11 @@ class JarvisConversationService : Service() {
         audioPlayer?.flush()
         audioPlayer?.release()
         audioPlayer = null
+
+        releaseMemeStopRecognizer()
+        if (isMemeAudioPlaying) {
+            memeAudioManager.stop("session_stopped")
+        }
 
         liveWebSocket?.disconnect()
         liveWebSocket = null
@@ -3266,6 +3320,10 @@ class JarvisConversationService : Service() {
         taskProgressOverlayJob = null
         taskProgressOverlay?.remove()
         taskProgressOverlay = null
+        releaseMemeStopRecognizer()
+        memeAudioManager.onPlaybackStarted = null
+        memeAudioManager.onPlaybackStopped = null
+        memeAudioManager.stop("service_destroyed")
         stopActiveConversation()
         exitStandbyListening()
         try {
@@ -3281,6 +3339,135 @@ class JarvisConversationService : Service() {
         serviceScope.cancel()
         if (activeInstance === this) activeInstance = null
         super.onDestroy()
+    }
+
+    // ---------------------------------------------------------------------
+    // Local Meme Audio Lifecycle, Silence Gate & Instant Voice Stop
+    // ---------------------------------------------------------------------
+
+    private fun setupMemeAudioCallbacks() {
+        memeAudioManager.onPlaybackStarted = { trackName ->
+            Log.i("JarvisService", "Meme playback started: '$trackName' — silencing AI & gating mic")
+            isMemeAudioPlaying = true
+            memeStartedAtMs = System.currentTimeMillis()
+            suppressAudioUntilTurnComplete = true
+            thinkingTimeoutJob?.cancel()
+            thinkingTimeoutJob = null
+            audioPlayer?.flush()
+            try { tts?.stop() } catch (_: Exception) {}
+            preConnectAudioQueue.clear()
+            consecutiveVoicedFrames = 0
+            setConversationState(ConversationState.IDLE)
+            initMemeStopRecognizer()
+        }
+
+        memeAudioManager.onPlaybackStopped = { reason, pendingFollowUpSpeech ->
+            Log.i("JarvisService", "Meme playback stopped (reason=$reason, hasFollowUp=${!pendingFollowUpSpeech.isNullOrBlank()})")
+            isMemeAudioPlaying = false
+            releaseMemeStopRecognizer()
+            lastPlaybackEndTime = System.currentTimeMillis()
+            suppressAudioUntilTurnComplete = false
+            currentTurnUserText.clear()
+            currentTurnAssistantText.clear()
+            preConnectAudioQueue.clear()
+            hasSpeechInCurrentUtterance = false
+            hasSignalledUtteranceEnd = false
+            consecutiveVoicedFrames = 0
+            totalVoicedFramesInCurrentUtterance = 0
+
+            val shouldSpeakFollowUp = (reason == "duration_reached" || reason == "completed") &&
+                !pendingFollowUpSpeech.isNullOrBlank()
+            if (shouldSpeakFollowUp) {
+                val followUp = pendingFollowUpSpeech!!.trim()
+                if (liveWebSocket?.isSessionReady() == true) {
+                    liveWebSocket?.sendClientContent(followUp)
+                } else {
+                    announce(followUp)
+                }
+            } else if (reason == "user_stop") {
+                Log.i("JarvisService", "Meme stopped by user — staying silent until user speaks next.")
+            }
+        }
+    }
+
+    private fun isMemeStopGraceElapsed(): Boolean {
+        return (System.currentTimeMillis() - memeStartedAtMs) >= MEME_STOP_GRACE_MS
+    }
+
+    private fun isMemeStopKeyword(text: String): Boolean {
+        val clean = text.lowercase(Locale.ROOT).trim()
+        if (clean.isBlank()) return false
+        val keywords = listOf(
+            "stop", "ruk", "ruk jao", "rok do", "band karo",
+            "स्टॉप", "रुक", "रुक जाओ", "रोक दो", "बंद करो"
+        )
+        return keywords.any { containsPhrase(clean, it) }
+    }
+
+    private fun tryHandleMemeStopSpeech(text: String, source: String): Boolean {
+        if (!isMemeAudioPlaying) return false
+        if (!isMemeStopGraceElapsed()) {
+            Log.d("JarvisService", "Ignoring stop check from $source during 400ms grace window")
+            return false
+        }
+        if (isMemeStopKeyword(text)) {
+            Log.i("JarvisService", "Instant voice stop detected from $source: '$text'")
+            memeAudioManager.stop("user_stop")
+            return true
+        }
+        return false
+    }
+
+    private fun initMemeStopRecognizer() {
+        val model = VoskModelManager.model ?: return
+        synchronized(memeStopRecognizerLock) {
+            releaseMemeStopRecognizerLocked()
+            try {
+                val grammar = "[\"stop\", \"ruk\", \"ruk jao\", \"band karo\", \"rok do\", \"[unk]\"]"
+                val rec = Recognizer(model, AudioRecorder.SAMPLE_RATE.toFloat(), grammar)
+                memeStopRecognizer = rec
+                Log.i("JarvisService", "Lightweight local Vosk stop recognizer active for meme playback")
+            } catch (e: Exception) {
+                Log.w("JarvisService", "Failed to init meme stop recognizer: ${e.message}")
+                memeStopRecognizer = null
+            }
+        }
+    }
+
+    private fun feedMemeStopRecognizer(chunk: ByteArray) {
+        if (chunk.isEmpty() || !isMemeAudioPlaying) return
+        val matchedText: String? = synchronized(memeStopRecognizerLock) {
+            val rec = memeStopRecognizer ?: return@synchronized null
+            try {
+                val isFinal = rec.acceptWaveForm(chunk, chunk.size)
+                val rawJson = if (isFinal) rec.result else rec.partialResult
+                val json = JSONObject(rawJson)
+                val candidate = if (isFinal) json.optString("text", "") else json.optString("partial", "")
+                if (candidate.isNotBlank() && isMemeStopKeyword(candidate)) candidate else null
+            } catch (e: Exception) {
+                Log.w("JarvisService", "Meme stop recognizer error: ${e.message}")
+                null
+            }
+        }
+        if (matchedText != null) {
+            tryHandleMemeStopSpeech(matchedText, "vosk_local")
+        }
+    }
+
+    private fun releaseMemeStopRecognizer() {
+        synchronized(memeStopRecognizerLock) {
+            releaseMemeStopRecognizerLocked()
+        }
+    }
+
+    private fun releaseMemeStopRecognizerLocked() {
+        val rec = memeStopRecognizer
+        memeStopRecognizer = null
+        if (rec != null) {
+            try {
+                rec.close()
+            } catch (_: Exception) {}
+        }
     }
 
     // ---------------------------------------------------------------------

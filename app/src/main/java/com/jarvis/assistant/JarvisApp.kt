@@ -2,6 +2,7 @@ package com.jarvis.assistant
 
 import android.app.Application
 import com.jarvis.assistant.security.SecurityManager
+import com.jarvis.assistant.audio.MemeAudioManager
 import com.jarvis.assistant.audio.VoskModelManager
 import com.jarvis.assistant.automation.command.CommandExecutor
 import com.jarvis.assistant.automation.contacts.ContactResolver
@@ -55,6 +56,9 @@ class JarvisApp : Application() {
     lateinit var whatsAppAssistant: WhatsAppAssistant
         private set
 
+    lateinit var memeAudioManager: MemeAudioManager
+        private set
+
     lateinit var commandExecutor: CommandExecutor
         private set
 
@@ -76,13 +80,15 @@ class JarvisApp : Application() {
         contactResolver = ContactResolver(this)
         phoneControlManager = PhoneControlManager(this, contactResolver)
         whatsAppAssistant = WhatsAppAssistant(this, contactResolver)
+        memeAudioManager = MemeAudioManager(this)
 
         // Command Engine
         commandExecutor = CommandExecutor(
             phoneManager = phoneControlManager,
             youtubeManager = youTubeAutomationManager,
             whatsappAssistant = whatsAppAssistant,
-            memoryManager = memoryManager
+            memoryManager = memoryManager,
+            memeAudioManager = memeAudioManager
         )
 
         VoskModelManager.init(this, CoroutineScope(Dispatchers.Default))

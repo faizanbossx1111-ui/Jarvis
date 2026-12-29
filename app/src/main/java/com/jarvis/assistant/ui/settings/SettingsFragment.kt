@@ -1,5 +1,8 @@
 package com.jarvis.assistant.ui.settings
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
@@ -120,6 +123,18 @@ class SettingsFragment : Fragment() {
             "custom" -> "Custom (${preferences.customThemeColor})"
             else -> "Light Theme"
         }
+
+        // Meme Audio Folder (MT Manager)
+        refreshMemeAudioInfo()
+    }
+
+    private fun refreshMemeAudioInfo() {
+        val memeManager = JarvisApp.instance.memeAudioManager
+        val folderPath = memeManager.getExternalMemesDir().absolutePath
+        val (externalCount, bundledCount) = memeManager.getMemeCounts()
+        val total = externalCount + bundledCount
+        binding.tvMemeFolderPath.text = folderPath
+        binding.tvMemeAudioCount.text = "Total: $total (External: $externalCount • Bundled: $bundledCount)"
     }
 
     private fun setupClickListeners() {
@@ -171,6 +186,38 @@ class SettingsFragment : Fragment() {
 
         binding.rowApplications.setOnClickListener {
             startActivity(Intent(requireContext(), HandsFreeActivity::class.java))
+        }
+
+        // Section 2b: Meme Audio Folder (MT Manager)
+        val copyMemePathAction = {
+            val path = JarvisApp.instance.memeAudioManager.getExternalMemesDir().absolutePath
+            val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("MT Manager Memes Path", path))
+            Toast.makeText(requireContext(), "Path copied: $path", Toast.LENGTH_SHORT).show()
+        }
+        binding.rowMemeFolder.setOnClickListener { copyMemePathAction() }
+        binding.btnCopyMemePath.setOnClickListener { copyMemePathAction() }
+
+        binding.btnBackupMemes.setOnClickListener {
+            val count = JarvisApp.instance.memeAudioManager.backupExternalMemes()
+            refreshMemeAudioInfo()
+            val msg = if (count > 0) {
+                "Backed up $count meme audio file(s) to _backup/"
+            } else {
+                "No external meme files found to back up."
+            }
+            Toast.makeText(requireContext(), msg, Toast.LENGTH_SHORT).show()
+        }
+
+        binding.btnRestoreMemes.setOnClickListener {
+            val count = JarvisApp.instance.memeAudioManager.restoreFromBackup()
+            refreshMemeAudioInfo()
+            val msg = if (count > 0) {
+                "Restored $count meme audio file(s) from _backup/"
+            } else {
+                "No backup files found in _backup/."
+            }
+            Toast.makeText(requireContext(), msg, Toast.LENGTH_SHORT).show()
         }
 
         // Section 3: Appearance & Security
